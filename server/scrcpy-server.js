@@ -4,16 +4,17 @@ const adbClient = require('./adb-client');
 /**
  * scrcpy-server 连接管理
  *
- * scrcpy v2 协议 (tunnel_forward=true):
- * 1. 服务端监听 localabstract:scrcpy
+ * scrcpy v4.0 协议 (tunnel_forward=true):
+ * 1. 服务端监听 localabstract:scrcpy_<SCID>
  * 2. 客户端依次连接: video socket → control socket
- * 3. 每个连接先收到 1 字节 dummy byte (0x00)
- * 4. Video socket: dummy + device_name(64B) + codec_meta(12B) + frames
- * 5. Control socket: dummy, 然后接收控制消息
+ * 3. 第一个 socket 会先收到 1 字节 dummy byte (0x00)
+ * 4. 第一个 socket 上接着发送设备元数据 (device name)
+ * 5. Video socket: codec_meta(12B) + frames
+ * 6. Control socket: 接收控制消息
  */
 class ScrcpyServer {
     constructor() {
-        this.activeConnections = new Map(); // serial → { videoSocket, controlSocket, port, serverProcess }
+        this.activeConnections = new Map(); // serial → { videoSocket, controlSocket, port, serverProcess, scid }
     }
 
     /**
@@ -25,26 +26,28 @@ class ScrcpyServer {
             await this.stop(serial);
         }
 
+        // 生成 scid（31-bit 随机数，传给服务器和 socket 名都用十六进制）
+        const scid = (require('crypto').randomBytes(4).readUInt32BE(0) & 0x7FFFFFFF);
+
         // 1. 推送 scrcpy-server.jar 到设备
         await adbClient.pushServer(serial);
 
         // 2. 清理旧的端口转发，建立新的
         await adbClient.removeForward(serial);
-        const port = await adbClient.forward(serial);
+        const port = await adbClient.forward(serial, scid);
 
         // 3. 启动 scrcpy-server
-        const serverProcess = await adbClient.startScrcpyServer(serial, options);
+        const serverProcess = await adbClient.startScrcpyServer(serial, scid, options);
 
         // 4. 等待并连接 video socket
         const videoSocket = await this._connectWithRetry(port);
         await this._readDummyByte(videoSocket, 'video');
 
-        // 5. 读取设备信息
-        const deviceInfo = await this._readDeviceInfo(videoSocket);
-
-        // 6. 连接 control socket
+        // 5. 连接 control socket（v4.0 只有第一个 socket 发 dummy byte）
         const controlSocket = await this._connectWithRetry(port);
-        await this._readDummyByte(controlSocket, 'control');
+
+        // 6. 两个 socket 都连上后，服务器才开始发设备信息和视频数据
+        const deviceInfo = await this._readDeviceInfo(videoSocket);
 
         const connection = {
             videoSocket,
@@ -53,6 +56,7 @@ class ScrcpyServer {
             serverProcess,
             deviceInfo,
             serial,
+            scid,
         };
 
         this.activeConnections.set(serial, connection);

@@ -2,10 +2,19 @@ const adb = require('@devicefarmer/adbkit');
 const fs = require('fs');
 const path = require('path');
 const portfinder = require('portfinder');
+const crypto = require('crypto');
 
 const SCRCPY_SERVER_REMOTE_PATH = '/data/local/tmp/scrcpy-server.jar';
+const SCRCPY_VERSION = '4.0';
 const VENDOR_DIR = path.resolve(__dirname, '..', 'vendor');
 const VENDOR_SERVER_PATH = path.join(VENDOR_DIR, 'scrcpy-server');
+
+/**
+ * 生成 scrcpy scid（31-bit 随机数）
+ */
+function generateScid() {
+    return (crypto.randomBytes(4).readUInt32BE(0) & 0x7FFFFFFF);
+}
 
 // 查找 adb 可执行文件：优先 vendor 目录，其次系统 PATH
 function findAdbBin() {
@@ -41,7 +50,7 @@ class AdbClient {
         const devices = await this.client.listDevices();
         return devices.map(d => ({
             serial: d.id,
-            state: d.state, // 'device' | 'offline' | 'unauthorized' 等
+            state: d.type, // 'device' | 'offline' | 'unauthorized' 等 (adbkit 字段名为 type)
         }));
     }
 
@@ -54,7 +63,7 @@ class AdbClient {
         tracker.on('change', () => {
             const devices = tracker.list.map(d => ({
                 serial: d.id,
-                state: d.state,
+                state: d.type, // adbkit 字段名为 type
             }));
             onChange(devices);
         });
@@ -86,10 +95,11 @@ class AdbClient {
         try {
             const device = this._device(serial);
             const stream = fs.createReadStream(VENDOR_SERVER_PATH);
+            // device.push() 返回 Promise<PushTransfer>，需要先 await 拿到 transfer 对象
+            const transfer = await device.push(stream, SCRCPY_SERVER_REMOTE_PATH);
             await new Promise((resolve, reject) => {
-                device.push(stream, SCRCPY_SERVER_REMOTE_PATH)
-                    .on('end', resolve)
-                    .on('error', reject);
+                transfer.on('end', resolve);
+                transfer.on('error', reject);
             });
             console.log('[ADB] scrcpy-server pushed successfully');
         } catch (err) {
@@ -99,13 +109,16 @@ class AdbClient {
 
     /**
      * 建立端口转发：本地 TCP 端口 → 设备 localabstract socket
+     * @param {string} serial - 设备序列号
+     * @param {number} scid - scrcpy 会话 ID
      * @returns {number} 分配的本地端口号
      */
-    async forward(serial) {
+    async forward(serial, scid) {
         const port = await portfinder.getPortPromise({ port: 8900 });
         const device = this._device(serial);
-        await device.forward(`tcp:${port}`, 'localabstract:scrcpy');
-        console.log(`[ADB] Forward: tcp:${port} → localabstract:scrcpy (${serial})`);
+        const socketName = `localabstract:scrcpy_${scid.toString(16).padStart(8, '0')}`;
+        await device.forward(`tcp:${port}`, socketName);
+        console.log(`[ADB] Forward: tcp:${port} → ${socketName} (${serial})`);
         return port;
     }
 
@@ -115,12 +128,7 @@ class AdbClient {
     async removeForward(serial) {
         try {
             const device = this._device(serial);
-            const forwards = await device.listForwards();
-            for (const fwd of forwards) {
-                if (fwd.remote === 'localabstract:scrcpy') {
-                    await device.forward(null, null);
-                }
-            }
+            await device.forward(null, null);
         } catch (err) {
             console.warn(`[ADB] Failed to remove forwards for ${serial}:`, err.message);
         }
@@ -145,8 +153,12 @@ class AdbClient {
 
     /**
      * 启动 scrcpy-server 进程
+     * @param {string} serial - 设备序列号
+     * @param {number} scid - scrcpy 会话 ID
+     * @param {object} options - 可选参数
+     * @returns {Promise<Socket>} shell 流
      */
-    async startScrcpyServer(serial, options = {}) {
+    async startScrcpyServer(serial, scid, options = {}) {
         const {
             maxSize = 1920,
             maxFps = 30,
@@ -154,6 +166,8 @@ class AdbClient {
         } = options;
 
         const args = [
+            SCRCPY_VERSION,       // 第一个参数必须是版本号
+            `scid=${scid.toString(16)}`,  // scid 必须传十六进制字符串
             `max_size=${maxSize}`,
             `max_fps=${maxFps}`,
             `video_bit_rate=${bitRate}`,
@@ -167,12 +181,11 @@ class AdbClient {
             'send_device_meta=true',
             'send_frame_meta=true',
             'send_dummy_byte=true',
-            'send_codec_meta=true',
             'log_level=info',
         ];
 
         const cmd = `CLASSPATH=${SCRCPY_SERVER_REMOTE_PATH} app_process / com.genymobile.scrcpy.Server ${args.join(' ')}`;
-        console.log(`[ADB] Starting scrcpy-server on ${serial}...`);
+        console.log(`[ADB] Starting scrcpy-server on ${serial} (v${SCRCPY_VERSION}, scid=${scid})...`);
 
         return new Promise((resolve, reject) => {
             const device = this._device(serial);
@@ -182,6 +195,8 @@ class AdbClient {
                         const text = data.toString();
                         if (text.includes('[server] INFO:')) {
                             console.log('[scrcpy-server]', text.trim());
+                        } else if (text.includes('[server] ERROR:') || text.includes('Exception')) {
+                            console.error('[scrcpy-server]', text.trim());
                         }
                     });
                     stream.on('close', (code) => {

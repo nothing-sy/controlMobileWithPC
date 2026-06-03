@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Android 远程控制</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <!-- 顶部标题栏 -->
+    <header class="app-header">
+        <div class="header-left">
+            <span class="logo">📱</span>
+            <h1>Android Remote Control</h1>
+        </div>
+        <div class="header-right" id="status-bar">
+            <span class="status-indicator yellow"></span>
+            <span id="status-text">连接中...</span>
+            <span id="fps-text"></span>
+            <span id="device-info-text"></span>
+        </div>
+    </header>
+
+    <!-- 连接面板 -->
+    <main class="main-content">
+        <section id="connect-panel" class="panel">
+            <div class="panel-card">
+                <h2>🔗 连接设备</h2>
+                <p class="hint">请通过 USB 连接安卓手机，并确保已开启 USB 调试模式</p>
+                <div class="connect-form">
+                    <select id="device-select">
+                        <option value="">检测设备中...</option>
+                    </select>
+                    <button id="btn-refresh-devices" class="btn btn-icon" title="刷新设备列表">🔄</button>
+                </div>
+                <div class="connect-actions">
+                    <button id="btn-connect" class="btn btn-primary" disabled>连接设备</button>
+                    <button id="btn-disconnect" class="btn btn-danger hidden">断开连接</button>
+                </div>
+            </div>
+        </section>
+
+        <!-- 视频区域 -->
+        <section id="video-container" class="video-section hidden">
+            <div class="video-wrapper">
+                <video id="device-screen" autoplay playsinline muted></video>
+                <div id="touch-overlay" class="touch-overlay"></div>
+                <div id="loading-overlay" class="loading-overlay hidden">
+                    <div class="spinner"></div>
+                    <p>正在启动屏幕镜像...</p>
+                </div>
+            </div>
+        </section>
+
+        <!-- 控制栏 -->
+        <nav id="control-bar" class="control-bar hidden">
+            <button id="btn-home" class="ctrl-btn" title="Home 键">
+                <span class="ctrl-icon">⌂</span>
+                <span class="ctrl-label">Home</span>
+            </button>
+            <button id="btn-back" class="ctrl-btn" title="返回键">
+                <span class="ctrl-icon">←</span>
+                <span class="ctrl-label">返回</span>
+            </button>
+            <button id="btn-recent" class="ctrl-btn" title="最近任务">
+                <span class="ctrl-icon">☰</span>
+                <span class="ctrl-label">最近</span>
+            </button>
+            <div class="ctrl-divider"></div>
+            <button id="btn-power" class="ctrl-btn" title="电源键">
+                <span class="ctrl-icon">⏻</span>
+                <span class="ctrl-label">电源</span>
+            </button>
+            <button id="btn-vol-up" class="ctrl-btn" title="音量+">
+                <span class="ctrl-icon">🔊</span>
+                <span class="ctrl-label">音量+</span>
+            </button>
+            <button id="btn-vol-down" class="ctrl-btn" title="音量-">
+                <span class="ctrl-icon">🔉</span>
+                <span class="ctrl-label">音量-</span>
+            </button>
+            <div class="ctrl-divider"></div>
+            <button id="btn-rotate" class="ctrl-btn" title="旋转屏幕">
+                <span class="ctrl-icon">🔄</span>
+                <span class="ctrl-label">旋转</span>
+            </button>
+        </nav>
+    </main>
+
+    <!-- 错误提示 -->
+    <div id="error-toast" class="toast hidden"></div>
+
+    <script src="js/video-player.js"></script>
+    <script src="js/device-control.js"></script>
+    <script src="js/app.js"></script>
+</body>
+</html>

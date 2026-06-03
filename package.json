@@ -1,0 +1,19 @@
+{
+  "name": "controlmobilewithpc",
+  "version": "1.0.0",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "check-adb": "node scripts/check-adb.js"
+  },
+  "keywords": ["android", "adb", "scrcpy", "remote-control"],
+  "author": "chensiyuan",
+  "license": "ISC",
+  "description": "通过网页USB连接控制安卓手机 - 实时屏幕镜像与远程操控",
+  "dependencies": {
+    "@devicefarmer/adbkit": "^3.3.8",
+    "express": "^5.2.1",
+    "portfinder": "^1.0.38",
+    "ws": "^8.21.0"
+  }
+}

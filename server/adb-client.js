@@ -128,9 +128,15 @@ class AdbClient {
     async removeForward(serial) {
         try {
             const device = this._device(serial);
-            await device.forward(null, null);
+            // 列出该设备的所有端口转发并逐个移除
+            const forwards = await device.listForwards();
+            for (const f of forwards) {
+                if (f.remote.includes('scrcpy')) {
+                    await device.forward(`tcp:${f.local.replace('tcp:', '')}`, '');
+                }
+            }
         } catch (err) {
-            console.warn(`[ADB] Failed to remove forwards for ${serial}:`, err.message);
+            // 忽略清理错误，不影响主流程
         }
     }
 
@@ -149,6 +155,27 @@ class AdbClient {
                 })
                 .catch(reject);
         });
+    }
+
+    /**
+     * 获取设备屏幕分辨率
+     * @returns {{ width: number, height: number }}
+     */
+    async getScreenSize(serial) {
+        const output = await this.shell(serial, 'wm size');
+        const match = output.match(/Physical size: (\d+)x(\d+)/);
+        if (match) {
+            return { width: parseInt(match[1], 10), height: parseInt(match[2], 10) };
+        }
+        console.warn('[ADB] Cannot parse screen size from:', output.trim());
+        return { width: 1080, height: 1920 };
+    }
+
+    /**
+     * 检查 scrcpy-server 文件是否存在
+     */
+    checkServerFile() {
+        return fs.existsSync(VENDOR_SERVER_PATH);
     }
 
     /**
@@ -193,16 +220,11 @@ class AdbClient {
                 .then((stream) => {
                     stream.on('data', (data) => {
                         const text = data.toString();
-                        if (text.includes('[server] INFO:')) {
-                            console.log('[scrcpy-server]', text.trim());
-                        } else if (text.includes('[server] ERROR:') || text.includes('Exception')) {
-                            console.error('[scrcpy-server]', text.trim());
-                        }
+                        // 打印所有 scrcpy-server 输出，不限于 INFO/ERROR
+                        console.log('[scrcpy-server]', text.trim());
                     });
                     stream.on('close', (code) => {
-                        if (code !== 0 && code !== null) {
-                            console.warn(`[scrcpy-server] Exited with code ${code}`);
-                        }
+                        console.warn(`[scrcpy-server] Process exited with code ${code}`);
                     });
                     stream.on('error', reject);
                     // 给 scrcpy-server 启动时间

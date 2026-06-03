@@ -13,14 +13,14 @@ const adbClient = require('./adb-client');
 class ConnectionManager {
     constructor() {
         // ws → scrcpy 的映射
-        this.sessions = new Map(); // ws → { serial, running }
+        this.sessions = new Map(); // ws → { serial, running, connecting }
     }
 
     /**
      * 处理新 WebSocket 连接（由 server/index.js 调用）
      */
     handleConnection(ws) {
-        ws.on('message', (raw) => this._onMessage(ws, raw));
+        ws.on('message', (raw, isBinary) => this._onMessage(ws, raw, isBinary));
         ws.on('close', () => this._onClose(ws));
         ws.on('error', (err) => {
             console.error(`[ConnectionManager] WebSocket error:`, err.message);
@@ -31,9 +31,10 @@ class ConnectionManager {
     /**
      * 统一消息处理入口
      */
-    async _onMessage(ws, raw) {
+    async _onMessage(ws, raw, isBinary) {
         // 二进制消息 = 仅在镜像会话中有效（控制消息预编码）
-        if (Buffer.isBuffer(raw) || raw instanceof ArrayBuffer) {
+        // 注意: ws v8+ 所有消息都是 Buffer，必须用 isBinary 参数区分
+        if (isBinary) {
             const session = this.sessions.get(ws);
             if (session && session.running) {
                 const conn = scrcpyServer.getConnection(session.serial);
@@ -50,7 +51,7 @@ class ConnectionManager {
 
             switch (message.type) {
                 case 'start_mirror':
-                    await this.startMirror(ws, message.data.serial);
+                    await this.startMirror(ws, message.data?.serial);
                     break;
                 case 'stop_mirror':
                     await this.stopMirror(ws);
@@ -73,6 +74,21 @@ class ConnectionManager {
             }
         } catch (err) {
             console.error('[ConnectionManager] Message handling error:', err.message);
+            // 确保错误也发送到前端
+            this._sendError(ws, `消息处理失败: ${err.message}`);
+        }
+    }
+
+    /**
+     * 安全地发送错误消息到前端
+     */
+    _sendError(ws, message) {
+        try {
+            if (ws.readyState === 1) { // WebSocket.OPEN
+                ws.send(JSON.stringify({ type: 'error', data: message }));
+            }
+        } catch (err) {
+            console.error('[ConnectionManager] Failed to send error to client:', err.message);
         }
     }
 
@@ -113,19 +129,41 @@ class ConnectionManager {
      * 启动镜像会话
      */
     async startMirror(ws, serial) {
-        if (this.sessions.has(ws)) {
-            ws.send(JSON.stringify({ type: 'error', data: 'Already mirroring' }));
+        if (!serial) {
+            this._sendError(ws, '未指定设备序列号');
+            return;
+        }
+
+        const existingSession = this.sessions.get(ws);
+        if (existingSession) {
+            if (existingSession.connecting) {
+                this._sendError(ws, '正在连接中，请勿重复点击');
+                return;
+            }
+            this._sendError(ws, '已有镜像会话在运行');
             return;
         }
 
         console.log(`[ConnectionManager] Starting mirror for ${serial}`);
 
+        // 先标记为 "正在连接" 状态，防止并发
+        this.sessions.set(ws, { serial, running: false, connecting: true });
+
         try {
             // 启动 scrcpy-server 并建立连接
             const connection = await scrcpyServer.start(serial);
 
-            const session = { serial, running: true };
-            this.sessions.set(ws, session);
+            // 检查 session 是否还存在（可能已被 close 清理）
+            const session = this.sessions.get(ws);
+            if (!session) {
+                // WebSocket 已关闭，清理 scrcpy 连接
+                console.log(`[ConnectionManager] WebSocket closed during setup, cleaning up`);
+                await scrcpyServer.stop(serial);
+                return;
+            }
+
+            session.running = true;
+            session.connecting = false;
 
             // 发送设备信息给浏览器
             ws.send(JSON.stringify({
@@ -135,7 +173,6 @@ class ConnectionManager {
                     deviceName: connection.deviceInfo.deviceName,
                     width: connection.deviceInfo.width,
                     height: connection.deviceInfo.height,
-                    codecId: connection.deviceInfo.codecId,
                 }
             }));
 
@@ -144,7 +181,10 @@ class ConnectionManager {
 
         } catch (err) {
             console.error(`[ConnectionManager] Failed to start mirror:`, err.message);
-            ws.send(JSON.stringify({ type: 'error', data: err.message }));
+            // 清理 session
+            this.sessions.delete(ws);
+            // 发送错误到前端
+            this._sendError(ws, `连接失败: ${err.message}`);
         }
     }
 
@@ -186,13 +226,26 @@ class ConnectionManager {
         const { videoSocket } = connection;
         let frameBuffer = Buffer.alloc(0);
         const FRAME_HEADER_SIZE = 12; // PTS(8) + size(4)
+        let firstData = true;
+        let forwardedCount = 0;
 
         const processData = (data) => {
+            if (firstData) {
+                firstData = false;
+                console.log(`[ConnectionManager] First video data: ${data.length} bytes`);
+            }
             frameBuffer = Buffer.concat([frameBuffer, data]);
 
             while (frameBuffer.length >= FRAME_HEADER_SIZE) {
                 const ptsFlags = frameBuffer.readBigInt64BE(0);
                 const frameSize = frameBuffer.readInt32BE(8);
+
+                // 诊断：打印前几帧的 header 信息
+                if (forwardedCount < 3 || frameSize < 0 || frameSize > 10 * 1024 * 1024) {
+                    const hex = Array.from(frameBuffer.slice(0, Math.min(20, frameBuffer.length)))
+                        .map(b => b.toString(16).padStart(2, '0')).join(' ');
+                    console.log(`[ConnectionManager] Header after #${forwardedCount}: frameSize=${frameSize}, bufLen=${frameBuffer.length}, hex=${hex}`);
+                }
 
                 // 检查是否有完整的帧数据
                 if (frameBuffer.length < FRAME_HEADER_SIZE + frameSize) {
@@ -201,9 +254,9 @@ class ConnectionManager {
 
                 // 防止异常大的帧（可能是数据错位）
                 if (frameSize < 0 || frameSize > 10 * 1024 * 1024) {
-                    console.warn(`[ConnectionManager] Invalid frame size: ${frameSize}, resetting buffer`);
-                    frameBuffer = Buffer.alloc(0);
-                    break;
+                    console.warn(`[ConnectionManager] Invalid frame size: ${frameSize}, bufferLen=${frameBuffer.length}, trying to resync...`);
+                    frameBuffer = frameBuffer.slice(1);
+                    continue;
                 }
 
                 const frameData = frameBuffer.slice(FRAME_HEADER_SIZE, FRAME_HEADER_SIZE + frameSize);
@@ -211,6 +264,12 @@ class ConnectionManager {
                 // 提取标志位
                 const isConfig = (ptsFlags & BigInt(0x8000000000000000)) !== BigInt(0);
                 const isKeyFrame = (ptsFlags & BigInt(0x4000000000000000)) !== BigInt(0);
+
+                forwardedCount++;
+                // 前 5 帧和之后每 100 帧打印一次
+                if (forwardedCount <= 5 || forwardedCount % 100 === 0) {
+                    console.log(`[ConnectionManager] Forwarded frame #${forwardedCount}: ${isConfig ? 'CONFIG' : isKeyFrame ? 'KEY' : 'P'} ${frameData.length}B, buffer=${frameBuffer.length}B`);
+                }
 
                 // 只在 WebSocket 开启时发送
                 if (ws.readyState === 1) { // WebSocket.OPEN
@@ -231,8 +290,22 @@ class ConnectionManager {
         videoSocket.on('data', processData);
 
         videoSocket.on('close', () => {
+            console.log(`[ConnectionManager] Video socket CLOSED. Forwarded ${forwardedCount} frames total.`);
             videoSocket.removeListener('data', processData);
         });
+
+        videoSocket.on('error', (err) => {
+            console.error(`[ConnectionManager] Video socket ERROR:`, err.message);
+        });
+
+        videoSocket.on('end', () => {
+            console.log(`[ConnectionManager] Video socket END (remote closed). Forwarded ${forwardedCount} frames.`);
+        });
+
+        // 5秒后检查状态
+        setTimeout(() => {
+            console.log(`[ConnectionManager] 5s status: forwarded=${forwardedCount}, socketDestroyed=${videoSocket.destroyed}, bufferLen=${frameBuffer.length}`);
+        }, 5000);
     }
 
     // ========== scrcpy 控制消息编码 ==========
@@ -252,12 +325,12 @@ class ConnectionManager {
     }
 
     /**
-     * Touch 消息 (29 bytes)
+     * Touch 消息 (32 bytes) — scrcpy v4.0 协议
      * [1] type=2 | [1] action | [8] pointerId | [4] x | [4] y
-     * | [2] screenWidth | [2] screenHeight | [2] pressure | [4] buttons
+     * | [2] screenWidth | [2] screenHeight | [2] pressure | [4] actionButton | [4] buttons
      */
     _encodeTouch(msg) {
-        const buf = Buffer.alloc(29);
+        const buf = Buffer.alloc(32);
         buf.writeUInt8(2, 0); // TYPE_TOUCH = 2
         buf.writeUInt8(msg.action, 1); // ACTION_DOWN=0, ACTION_UP=1, ACTION_MOVE=2
         buf.writeInt32BE(0, 2); // pointerId high
@@ -267,7 +340,8 @@ class ConnectionManager {
         buf.writeUInt16BE(msg.screenWidth, 18);
         buf.writeUInt16BE(msg.screenHeight, 20);
         buf.writeUInt16BE(msg.pressure || 0xFFFF, 22); // 默认最大压力
-        buf.writeInt32BE(msg.buttons || 0, 25);
+        buf.writeInt32BE(msg.actionButton || 0, 24); // actionButton
+        buf.writeInt32BE(msg.buttons || 0, 28); // buttons
         return buf;
     }
 
@@ -285,9 +359,12 @@ class ConnectionManager {
     }
 
     /**
-     * Scroll 消息 (21 bytes)
+     * Scroll 消息 (21 bytes) — scrcpy v4.0 协议
      * [1] type=3 | [4] x | [4] y | [2] screenWidth | [2] screenHeight
-     * | [4] hScroll | [4] vScroll
+     * | [2] hScroll | [2] vScroll | [4] buttons
+     *
+     * 注意: hScroll/vScroll 使用 int16 fixed-point 编码，
+     * 服务端解码为 float: value / 32768.0 * 16
      */
     _encodeScroll(msg) {
         const buf = Buffer.alloc(21);
@@ -296,19 +373,25 @@ class ConnectionManager {
         buf.writeInt32BE(Math.round(msg.y), 5);
         buf.writeUInt16BE(msg.screenWidth, 9);
         buf.writeUInt16BE(msg.screenHeight, 11);
-        buf.writeInt32BE(msg.hScroll || 0, 13);
-        buf.writeInt32BE(msg.vScroll || 0, 17);
+        // 将滚动增量归一化到 int16 范围并编码为 fixed-point
+        // scrcpy 期望值在 [-32768, 32767] 范围，解码后 *16 得到实际滚动量
+        const hScroll = Math.max(-32768, Math.min(32767, Math.round((msg.hScroll || 0) * 100)));
+        const vScroll = Math.max(-32768, Math.min(32767, Math.round((msg.vScroll || 0) * 100)));
+        buf.writeInt16BE(hScroll, 13);
+        buf.writeInt16BE(vScroll, 15);
+        buf.writeInt32BE(msg.buttons || 0, 17); // buttons
         return buf;
     }
 
     /**
-     * Command 消息（简单动作）
-     * 4 = BACK_OR_SCREEN_ON, 5 = EXPAND_NOTIFICATION_PANEL
-     * 6 = EXPAND_SETTINGS_PANEL, 7 = COLLAPSE_PANELS
-     * 11 = ROTATE_DEVICE
+     * Command 消息（简单动作）— scrcpy v4.0 协议
+     * 4 = BACK_OR_SCREEN_ON (需要额外 1 字节 action)
+     * 5 = EXPAND_NOTIFICATION_PANEL (仅 type 字节)
+     * 6 = EXPAND_SETTINGS_PANEL (仅 type 字节)
+     * 7 = COLLAPSE_PANELS (仅 type 字节)
+     * 11 = ROTATE_DEVICE (仅 type 字节)
      */
     _encodeCommand(msg) {
-        const buf = Buffer.alloc(1);
         const commandMap = {
             'back': 4,
             'screen_on': 4,
@@ -317,7 +400,19 @@ class ConnectionManager {
             'collapse_panels': 7,
             'rotate': 11,
         };
-        buf.writeUInt8(commandMap[msg.action] || 0, 0);
+        const type = commandMap[msg.action] || 0;
+
+        // TYPE_BACK_OR_SCREEN_ON (4) 需要额外 1 字节 action
+        if (type === 4) {
+            const buf = Buffer.alloc(2);
+            buf.writeUInt8(4, 0);
+            buf.writeUInt8(0, 1); // action = 0 (BACK press / SCREEN_ON)
+            return buf;
+        }
+
+        // 其他命令仅 1 字节 (type)
+        const buf = Buffer.alloc(1);
+        buf.writeUInt8(type, 0);
         return buf;
     }
 }

@@ -13,6 +13,8 @@ class App {
         this.reconnectTimer = null;
         this.reconnectAttempts = 0;
         this.maxReconnectAttempts = 5;
+        this.connectingTimer = null;     // 连接设备超时计时器
+        this.isConnectingDevice = false; // 是否正在连接设备（防止重复点击）
 
         // DOM 引用
         this.elements = {
@@ -61,6 +63,7 @@ class App {
         const wsUrl = `${protocol}//${location.host}`;
 
         this.ws = new WebSocket(wsUrl);
+        this.ws.binaryType = 'arraybuffer';
         this._updateStatus('connecting', '连接服务器...');
 
         this.ws.onopen = () => {
@@ -112,14 +115,17 @@ class App {
                 break;
 
             case 'device_info':
+                this._clearConnectingTimer();
                 this._onDeviceInfo(msg.data);
                 break;
 
             case 'error':
+                this._clearConnectingTimer();
                 this._onError(msg.data);
                 break;
 
             case 'mirror_stopped':
+                this._clearConnectingTimer();
                 this._onMirrorStopped();
                 break;
         }
@@ -177,8 +183,22 @@ class App {
         const serial = this.elements.deviceSelect.value;
         if (!serial) return;
 
+        // 防止重复点击
+        if (this.isConnectingDevice) {
+            console.log('[App] Already connecting, ignoring click');
+            return;
+        }
+        this.isConnectingDevice = true;
+        this.elements.connectBtn.disabled = true;
+
         this._updateStatus('connecting', `正在连接 ${serial}...`);
         this.elements.loadingOverlay.classList.remove('hidden');
+
+        // 设置连接超时 (30 秒)
+        this.connectingTimer = setTimeout(() => {
+            console.error('[App] Connection timeout');
+            this._onError('连接超时，请检查设备连接和 ADB 调试是否正常');
+        }, 30000);
 
         // 初始化视频播放器
         try {
@@ -195,14 +215,28 @@ class App {
                 data: { serial }
             }));
         } catch (err) {
+            this._clearConnectingTimer();
             this._onError(err.message);
         }
+    }
+
+    /**
+     * 清除连接超时计时器
+     */
+    _clearConnectingTimer() {
+        if (this.connectingTimer) {
+            clearTimeout(this.connectingTimer);
+            this.connectingTimer = null;
+        }
+        this.isConnectingDevice = false;
+        this.elements.connectBtn.disabled = false;
     }
 
     /**
      * 断开连接
      */
     _onDisconnect() {
+        this._clearConnectingTimer();
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
             this.ws.send(JSON.stringify({ type: 'stop_mirror' }));
         }
@@ -265,6 +299,10 @@ class App {
         this.elements.disconnectBtn.classList.add('hidden');
         this.elements.fpsText.textContent = '';
 
+        // 恢复连接按钮状态
+        this.isConnectingDevice = false;
+        this.elements.connectBtn.disabled = !this.elements.deviceSelect.value;
+
         this._updateStatus('connected', '已连接服务器');
     }
 
@@ -276,11 +314,17 @@ class App {
         this._updateStatus('error', `错误: ${message}`);
         this.elements.loadingOverlay.classList.add('hidden');
 
+        // 恢复连接按钮状态
+        this.isConnectingDevice = false;
+        this.elements.connectBtn.disabled = !this.elements.deviceSelect.value;
+
         // 显示错误提示
         const toast = document.getElementById('error-toast');
-        toast.textContent = message;
-        toast.classList.remove('hidden');
-        setTimeout(() => toast.classList.add('hidden'), 5000);
+        if (toast) {
+            toast.textContent = message;
+            toast.classList.remove('hidden');
+            setTimeout(() => toast.classList.add('hidden'), 5000);
+        }
     }
 
     /**

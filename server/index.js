@@ -74,7 +74,31 @@ adbClient.trackDevices((devices) => {
     console.warn('[ADB] Device tracking failed:', err.message);
 });
 
+// ========== 启动前检查 ==========
+
+function preFlightCheck() {
+    // 检查 scrcpy-server 文件是否存在
+    if (!adbClient.checkServerFile()) {
+        console.error(`\n`);
+        console.error(`  ╔═══════════════════════════════════════════════════════╗`);
+        console.error(`  ║  ⚠️  错误: vendor/scrcpy-server 文件不存在!          ║`);
+        console.error(`  ║                                                      ║`);
+        console.error(`  ║  请下载 scrcpy-server v4.0 并放入 vendor/ 目录:      ║`);
+        console.error(`  ║                                                      ║`);
+        console.error(`  ║  下载地址:                                           ║`);
+        console.error(`  ║  https://github.com/Genymobile/scrcpy/releases       ║`);
+        console.error(`  ║                                                      ║`);
+        console.error(`  ║  下载 scrcpy-server-v4.0 文件后重命名为:             ║`);
+        console.error(`  ║  vendor/scrcpy-server                                ║`);
+        console.error(`  ╚═══════════════════════════════════════════════════════╝`);
+        console.error(`\n`);
+        process.exit(1);
+    }
+}
+
 // ========== 启动服务 ==========
+
+preFlightCheck();
 
 server.listen(PORT, () => {
     console.log(`\n`);

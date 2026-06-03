@@ -7,10 +7,11 @@ const adbClient = require('./adb-client');
  * scrcpy v4.0 协议 (tunnel_forward=true):
  * 1. 服务端监听 localabstract:scrcpy_<SCID>
  * 2. 客户端依次连接: video socket → control socket
- * 3. 第一个 socket 会先收到 1 字节 dummy byte (0x00)
- * 4. 第一个 socket 上接着发送设备元数据 (device name)
- * 5. Video socket: codec_meta(12B) + frames
- * 6. Control socket: 接收控制消息
+ * 3. 第一个 socket (video) 会先收到 1 字节 dummy byte (0x00)
+ * 4. video socket 上接着发送设备名称 (64 字节, null-padded)
+ * 5. video socket 上发送编码元数据: codec_id (4B) + width (4B) + height (4B)
+ * 6. video socket: 帧数据 (12B header: PTS+flags 8B + size 4B + payload)
+ * 7. Control socket: 接收控制消息
  */
 class ScrcpyServer {
     constructor() {
@@ -29,25 +30,53 @@ class ScrcpyServer {
         // 生成 scid（31-bit 随机数，传给服务器和 socket 名都用十六进制）
         const scid = (require('crypto').randomBytes(4).readUInt32BE(0) & 0x7FFFFFFF);
 
+        console.log(`[ScrcpyServer] Starting connection for ${serial} (scid=${scid})`);
+
         // 1. 推送 scrcpy-server.jar 到设备
+        console.log(`[ScrcpyServer] Step 1/6: Pushing scrcpy-server to device...`);
         await adbClient.pushServer(serial);
 
         // 2. 清理旧的端口转发，建立新的
+        console.log(`[ScrcpyServer] Step 2/6: Setting up port forwarding...`);
         await adbClient.removeForward(serial);
         const port = await adbClient.forward(serial, scid);
 
         // 3. 启动 scrcpy-server
+        console.log(`[ScrcpyServer] Step 3/6: Starting scrcpy-server process...`);
         const serverProcess = await adbClient.startScrcpyServer(serial, scid, options);
 
         // 4. 等待并连接 video socket
+        console.log(`[ScrcpyServer] Step 4/6: Connecting video socket (port ${port})...`);
         const videoSocket = await this._connectWithRetry(port);
         await this._readDummyByte(videoSocket, 'video');
 
         // 5. 连接 control socket（v4.0 只有第一个 socket 发 dummy byte）
+        console.log(`[ScrcpyServer] Step 5/6: Connecting control socket...`);
         const controlSocket = await this._connectWithRetry(port);
 
-        // 6. 两个 socket 都连上后，服务器才开始发设备信息和视频数据
-        const deviceInfo = await this._readDeviceInfo(videoSocket);
+        // 6. 读取设备元数据 (name + codec_id + width + height = 76 bytes)
+        console.log(`[ScrcpyServer] Step 6/6: Reading device info...`);
+        const deviceMeta = await this._readDeviceMeta(videoSocket);
+
+        // 获取屏幕分辨率（用于触控坐标映射）
+        // 注意: videoWidth/videoHeight 是编码后的视频尺寸 (受 max_size 约束)，
+        // 触控需要用物理屏幕尺寸
+        let screenWidth = 1080, screenHeight = 1920;
+        try {
+            const size = await adbClient.getScreenSize(serial);
+            screenWidth = size.width;
+            screenHeight = size.height;
+        } catch (err) {
+            console.warn(`[ScrcpyServer] Failed to get screen size, using default: ${err.message}`);
+        }
+
+        const deviceInfo = {
+            deviceName: deviceMeta.deviceName,
+            width: screenWidth,
+            height: screenHeight,
+            videoWidth: deviceMeta.videoWidth,
+            videoHeight: deviceMeta.videoHeight,
+        };
 
         const connection = {
             videoSocket,
@@ -97,16 +126,27 @@ class ScrcpyServer {
     _connectWithRetry(port, maxRetries = 10, delay = 500) {
         return new Promise((resolve, reject) => {
             let attempts = 0;
+            let settled = false;
 
             const tryConnect = () => {
+                if (settled) return;
+
                 const socket = net.connect({ port, host: '127.0.0.1' }, () => {
+                    if (settled) {
+                        // 已经 settled（可能被 reject 了），关闭这个 socket
+                        socket.destroy();
+                        return;
+                    }
+                    settled = true;
                     resolve(socket);
                 });
 
                 socket.on('error', (err) => {
+                    if (settled) return;
                     attempts++;
                     if (attempts >= maxRetries) {
-                        reject(new Error(`Failed to connect to port ${port} after ${maxRetries} attempts: ${err.message}`));
+                        settled = true;
+                        reject(new Error(`无法连接到端口 ${port}（已重试 ${maxRetries} 次）: ${err.message}`));
                         return;
                     }
                     setTimeout(tryConnect, delay);
@@ -123,7 +163,7 @@ class ScrcpyServer {
     _readDummyByte(socket, label) {
         return new Promise((resolve, reject) => {
             const timeout = setTimeout(() => {
-                reject(new Error(`Timeout reading dummy byte on ${label} socket`));
+                reject(new Error(`读取 ${label} socket 握手字节超时`));
             }, 5000);
 
             const handler = (data) => {
@@ -145,24 +185,27 @@ class ScrcpyServer {
     }
 
     /**
-     * 读取设备信息 (scrcpy v2 设备元数据)
+     * 读取设备元数据 (scrcpy v2.0~v4.0 协议)
      *
-     * 格式:
-     *   [64 bytes] 设备名称 (null-padded)
-     *   [4 bytes]  视频编码 ID (big-endian int32)
-     *   [4 bytes]  视频宽度 (big-endian int32)
-     *   [4 bytes]  视频高度 (big-endian int32)
+     * video socket 上的完整数据流:
+     *   [64 bytes]  设备名称 (null-padded)
+     *   [4 bytes]   视频编码 ID (例如 "h264" = 0x68323634)
+     *   [4 bytes]   视频宽度 (big-endian uint32)
+     *   [4 bytes]   视频高度 (big-endian uint32)
+     * 共 76 字节
      */
-    _readDeviceInfo(socket) {
+    _readDeviceMeta(socket) {
         return new Promise((resolve, reject) => {
             const DEVICE_NAME_SIZE = 64;
-            const CODEC_META_SIZE = 12; // codecId(4) + width(4) + height(4)
-            const TOTAL_SIZE = DEVICE_NAME_SIZE + CODEC_META_SIZE;
-
+            const CODEC_ID_SIZE = 4;
+            const VIDEO_WIDTH_SIZE = 4;
+            const VIDEO_HEIGHT_SIZE = 4;
+            const TOTAL_SIZE = DEVICE_NAME_SIZE + CODEC_ID_SIZE + VIDEO_WIDTH_SIZE + VIDEO_HEIGHT_SIZE; // 76
             let buffer = Buffer.alloc(0);
 
             const timeout = setTimeout(() => {
-                reject(new Error('Timeout reading device info'));
+                socket.removeListener('data', handler);
+                reject(new Error('读取设备元数据超时'));
             }, 10000);
 
             const handler = (data) => {
@@ -172,26 +215,23 @@ class ScrcpyServer {
                     clearTimeout(timeout);
                     socket.removeListener('data', handler);
 
-                    // 放回多余数据
+                    // 放回多余数据（视频帧数据）
                     if (buffer.length > TOTAL_SIZE) {
-                        socket.unshift(buffer.slice(TOTAL_SIZE));
+                        socket.unshift(buffer.subarray(TOTAL_SIZE));
                     }
 
-                    const nameBuf = buffer.slice(0, DEVICE_NAME_SIZE);
+                    const nameBuf = buffer.subarray(0, DEVICE_NAME_SIZE);
                     // 找到 null 终止符
                     const nullIdx = nameBuf.indexOf(0);
-                    const deviceName = nameBuf.slice(0, nullIdx !== -1 ? nullIdx : DEVICE_NAME_SIZE).toString('utf-8');
+                    const deviceName = nameBuf.subarray(0, nullIdx !== -1 ? nullIdx : DEVICE_NAME_SIZE).toString('utf-8');
 
-                    const codecId = buffer.readInt32BE(DEVICE_NAME_SIZE);
-                    const width = buffer.readInt32BE(DEVICE_NAME_SIZE + 4);
-                    const height = buffer.readInt32BE(DEVICE_NAME_SIZE + 8);
+                    const codecId = buffer.subarray(DEVICE_NAME_SIZE, DEVICE_NAME_SIZE + CODEC_ID_SIZE).toString('ascii');
+                    const videoWidth = buffer.readUInt32BE(DEVICE_NAME_SIZE + CODEC_ID_SIZE);
+                    const videoHeight = buffer.readUInt32BE(DEVICE_NAME_SIZE + CODEC_ID_SIZE + VIDEO_WIDTH_SIZE);
 
-                    resolve({
-                        deviceName,
-                        codecId, // 0x68323634 = "h264"
-                        width,
-                        height,
-                    });
+                    console.log(`[ScrcpyServer] Codec: ${codecId}, Video: ${videoWidth}x${videoHeight}`);
+
+                    resolve({ deviceName, codecId, videoWidth, videoHeight });
                 }
             };
 

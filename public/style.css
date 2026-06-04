@@ -232,10 +232,60 @@ body {
     left: 0;
     right: 0;
     bottom: 0;
-    cursor: pointer;
+    cursor: none;
     z-index: 10;
     /* 不拦截任何视觉 */
     background: transparent;
+}
+
+/* 触控光标指示器 */
+.touch-cursor {
+    display: none;
+    position: absolute;
+    width: 12px;
+    height: 12px;
+    margin-left: -6px;
+    margin-top: -6px;
+    border-radius: 50%;
+    background: rgba(91, 127, 255, 0.6);
+    border: 2px solid rgba(255, 255, 255, 0.8);
+    pointer-events: none;
+    z-index: 11;
+    transition: width 0.1s, height 0.1s, margin 0.1s, background 0.1s;
+}
+
+.touch-cursor.active {
+    width: 20px;
+    height: 20px;
+    margin-left: -10px;
+    margin-top: -10px;
+    background: rgba(91, 127, 255, 0.9);
+    border-color: #fff;
+}
+
+/* 点击涟漪动画 */
+.touch-ripple {
+    position: absolute;
+    width: 10px;
+    height: 10px;
+    margin-left: -5px;
+    margin-top: -5px;
+    border-radius: 50%;
+    background: rgba(91, 127, 255, 0.5);
+    pointer-events: none;
+    z-index: 12;
+    animation: touch-ripple-anim 0.4s ease-out forwards;
+}
+
+@keyframes touch-ripple-anim {
+    0% {
+        transform: scale(1);
+        opacity: 0.7;
+    }
+    100% {
+        transform: scale(6);
+        opacity: 0;
+    }
 }
 
 .loading-overlay {

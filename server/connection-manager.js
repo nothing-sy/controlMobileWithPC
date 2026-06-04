@@ -32,6 +32,16 @@ class ConnectionManager {
      * 统一消息处理入口
      */
     async _onMessage(ws, raw, isBinary) {
+        // ★ 调试：追踪每条入站消息
+        if (!this._msgDebugCount) this._msgDebugCount = 0;
+        this._msgDebugCount++;
+        if (this._msgDebugCount <= 20) {
+            const preview = isBinary
+                ? `binary ${raw.length}B`
+                : raw.toString().substring(0, 120);
+            console.log(`[ConnectionManager] 收到消息 #${this._msgDebugCount}: isBinary=${isBinary}, data=${preview}`);
+        }
+
         // 二进制消息 = 仅在镜像会话中有效（控制消息预编码）
         // 注意: ws v8+ 所有消息都是 Buffer，必须用 isBinary 参数区分
         if (isBinary) {
@@ -97,10 +107,16 @@ class ConnectionManager {
      */
     _forwardControl(ws, message) {
         const session = this.sessions.get(ws);
-        if (!session || !session.running) return;
+        if (!session || !session.running) {
+            console.warn(`[ConnectionManager] 控制消息被丢弃: session=${!!session}, running=${session?.running}, type=${message.type}`);
+            return;
+        }
 
         const conn = scrcpyServer.getConnection(session.serial);
-        if (!conn || !conn.controlSocket || conn.controlSocket.destroyed) return;
+        if (!conn || !conn.controlSocket || conn.controlSocket.destroyed) {
+            console.warn(`[ConnectionManager] 控制通道不可用: conn=${!!conn}, controlSocket=${!!conn?.controlSocket}, destroyed=${conn?.controlSocket?.destroyed}, type=${message.type}`);
+            return;
+        }
 
         let binaryData = null;
         switch (message.type) {
@@ -112,6 +128,13 @@ class ConnectionManager {
         }
 
         if (binaryData) {
+            // 前 10 次打印调试日志
+            if (!this._controlMsgCount) this._controlMsgCount = 0;
+            this._controlMsgCount++;
+            if (this._controlMsgCount <= 10) {
+                const hex = binaryData.toString('hex').match(/.{1,2}/g).join(' ');
+                console.log(`[ConnectionManager] 控制消息 #${this._controlMsgCount}: type=${message.type}, bytes=${binaryData.length}, hex=${hex}`);
+            }
             conn.controlSocket.write(binaryData);
         }
     }
@@ -173,6 +196,8 @@ class ConnectionManager {
                     deviceName: connection.deviceInfo.deviceName,
                     width: connection.deviceInfo.width,
                     height: connection.deviceInfo.height,
+                    videoWidth: connection.deviceInfo.videoWidth,
+                    videoHeight: connection.deviceInfo.videoHeight,
                 }
             }));
 
@@ -330,6 +355,8 @@ class ConnectionManager {
      * | [2] screenWidth | [2] screenHeight | [2] pressure | [4] actionButton | [4] buttons
      */
     _encodeTouch(msg) {
+        const screenWidth = Math.min(0xFFFF, Math.max(0, msg.screenWidth || 0));
+        const screenHeight = Math.min(0xFFFF, Math.max(0, msg.screenHeight || 0));
         const buf = Buffer.alloc(32);
         buf.writeUInt8(2, 0); // TYPE_TOUCH = 2
         buf.writeUInt8(msg.action, 1); // ACTION_DOWN=0, ACTION_UP=1, ACTION_MOVE=2
@@ -337,9 +364,9 @@ class ConnectionManager {
         buf.writeInt32BE(msg.pointerId || 0, 6); // pointerId low
         buf.writeInt32BE(Math.round(msg.x), 10);
         buf.writeInt32BE(Math.round(msg.y), 14);
-        buf.writeUInt16BE(msg.screenWidth, 18);
-        buf.writeUInt16BE(msg.screenHeight, 20);
-        buf.writeUInt16BE(msg.pressure || 0xFFFF, 22); // 默认最大压力
+        buf.writeUInt16BE(screenWidth, 18);
+        buf.writeUInt16BE(screenHeight, 20);
+        buf.writeUInt16BE(Math.min(0xFFFF, msg.pressure || 0xFFFF), 22); // 默认最大压力
         buf.writeInt32BE(msg.actionButton || 0, 24); // actionButton
         buf.writeInt32BE(msg.buttons || 0, 28); // buttons
         return buf;
@@ -367,12 +394,14 @@ class ConnectionManager {
      * 服务端解码为 float: value / 32768.0 * 16
      */
     _encodeScroll(msg) {
+        const screenWidth = Math.min(0xFFFF, Math.max(0, msg.screenWidth || 0));
+        const screenHeight = Math.min(0xFFFF, Math.max(0, msg.screenHeight || 0));
         const buf = Buffer.alloc(21);
         buf.writeUInt8(3, 0); // TYPE_SCROLL = 3
         buf.writeInt32BE(Math.round(msg.x), 1);
         buf.writeInt32BE(Math.round(msg.y), 5);
-        buf.writeUInt16BE(msg.screenWidth, 9);
-        buf.writeUInt16BE(msg.screenHeight, 11);
+        buf.writeUInt16BE(screenWidth, 9);
+        buf.writeUInt16BE(screenHeight, 11);
         // 将滚动增量归一化到 int16 范围并编码为 fixed-point
         // scrcpy 期望值在 [-32768, 32767] 范围，解码后 *16 得到实际滚动量
         const hScroll = Math.max(-32768, Math.min(32767, Math.round((msg.hScroll || 0) * 100)));

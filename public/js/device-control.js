@@ -22,6 +22,14 @@ class DeviceControl {
         this.deviceHeight = deviceInfo.height;
         this.isTouching = false;
         this.enabled = true;
+        this._sendCount = 0;
+        this._lastMoveTime = 0;
+        this._moveThrottle = 16; // ~60fps
+
+        // 创建光标指示器
+        this._cursor = document.createElement('div');
+        this._cursor.className = 'touch-cursor';
+        this.overlay.appendChild(this._cursor);
 
         this._onMouseDown = this._onMouseDown.bind(this);
         this._onMouseMove = this._onMouseMove.bind(this);
@@ -30,8 +38,12 @@ class DeviceControl {
         this._onKeyDown = this._onKeyDown.bind(this);
         this._onKeyUp = this._onKeyUp.bind(this);
         this._onContextMenu = this._onContextMenu.bind(this);
+        this._onMouseEnter = this._onMouseEnter.bind(this);
+        this._onMouseLeave = this._onMouseLeave.bind(this);
 
         this._bind();
+
+        console.log(`[DeviceControl] 初始化完成, 设备分辨率: ${this.deviceWidth}x${this.deviceHeight}, overlay: ${this.overlay ? this.overlay.id : 'null'}`);
     }
 
     /**
@@ -43,6 +55,10 @@ class DeviceControl {
         this.overlay.addEventListener('mouseup', this._onMouseUp);
         this.overlay.addEventListener('wheel', this._onWheel, { passive: false });
         this.overlay.addEventListener('contextmenu', this._onContextMenu);
+        this.overlay.addEventListener('mouseenter', this._onMouseEnter);
+        this.overlay.addEventListener('mouseleave', this._onMouseLeave);
+        // mouseup 绑定到 document，防止拖出 overlay 后丢失事件
+        document.addEventListener('mouseup', this._onMouseUp);
         document.addEventListener('keydown', this._onKeyDown);
         document.addEventListener('keyup', this._onKeyUp);
     }
@@ -56,8 +72,14 @@ class DeviceControl {
         this.overlay.removeEventListener('mouseup', this._onMouseUp);
         this.overlay.removeEventListener('wheel', this._onWheel);
         this.overlay.removeEventListener('contextmenu', this._onContextMenu);
+        this.overlay.removeEventListener('mouseenter', this._onMouseEnter);
+        this.overlay.removeEventListener('mouseleave', this._onMouseLeave);
+        document.removeEventListener('mouseup', this._onMouseUp);
         document.removeEventListener('keydown', this._onKeyDown);
         document.removeEventListener('keyup', this._onKeyUp);
+        if (this._cursor && this._cursor.parentElement) {
+            this._cursor.parentElement.removeChild(this._cursor);
+        }
         this.enabled = false;
     }
 
@@ -75,12 +97,38 @@ class DeviceControl {
     }
 
     /**
-     * 发送 JSON 消息
+     * 发送 JSON 消息（带调试日志）
      */
     _send(message) {
-        if (this.ws && this.ws.readyState === WebSocket.OPEN && this.enabled) {
-            this.ws.send(JSON.stringify(message));
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+            if (this._sendCount < 5) {
+                console.warn(`[DeviceControl] WebSocket 未就绪, readyState=${this.ws?.readyState}`);
+            }
+            return;
         }
+        if (!this.enabled) return;
+
+        this._sendCount++;
+        if (this._sendCount <= 10) {
+            console.log(`[DeviceControl] 发送 #${this._sendCount}:`, JSON.stringify(message));
+        }
+
+        this.ws.send(JSON.stringify(message));
+    }
+
+    /**
+     * 显示点击涟漪效果
+     */
+    _showRipple(clientX, clientY) {
+        const rect = this.overlay.getBoundingClientRect();
+        const ripple = document.createElement('div');
+        ripple.className = 'touch-ripple';
+        ripple.style.left = (clientX - rect.left) + 'px';
+        ripple.style.top = (clientY - rect.top) + 'px';
+        this.overlay.appendChild(ripple);
+        setTimeout(() => {
+            if (ripple.parentElement) ripple.parentElement.removeChild(ripple);
+        }, 400);
     }
 
     // ========== 鼠标/触控事件 ==========
@@ -90,6 +138,13 @@ class DeviceControl {
         e.preventDefault();
         this.isTouching = true;
         const { x, y } = this._mapCoords(e.clientX, e.clientY);
+
+        // 涟漪反馈
+        this._showRipple(e.clientX, e.clientY);
+        // 光标按下状态
+        this._cursor.classList.add('active');
+
+        console.log(`[DeviceControl] mousedown → touch ACTION_DOWN at (${x}, ${y}), device: ${this.deviceWidth}x${this.deviceHeight}`);
         this._send({
             type: 'touch',
             action: 0, // ACTION_DOWN
@@ -102,7 +157,18 @@ class DeviceControl {
     }
 
     _onMouseMove(e) {
+        // 更新光标位置（无论是否在触摸）
+        const rect = this.overlay.getBoundingClientRect();
+        this._cursor.style.left = (e.clientX - rect.left) + 'px';
+        this._cursor.style.top = (e.clientY - rect.top) + 'px';
+
         if (!this.isTouching || !this.enabled) return;
+
+        // 节流：16ms 内只发送一次
+        const now = performance.now();
+        if (now - this._lastMoveTime < this._moveThrottle) return;
+        this._lastMoveTime = now;
+
         e.preventDefault();
         const { x, y } = this._mapCoords(e.clientX, e.clientY);
         this._send({
@@ -120,6 +186,10 @@ class DeviceControl {
         if (e.button !== 0 || !this.isTouching || !this.enabled) return;
         e.preventDefault();
         this.isTouching = false;
+
+        // 光标恢复
+        this._cursor.classList.remove('active');
+
         const { x, y } = this._mapCoords(e.clientX, e.clientY);
         this._send({
             type: 'touch',
@@ -130,6 +200,28 @@ class DeviceControl {
             screenHeight: this.deviceHeight,
             pressure: 0,
         });
+    }
+
+    _onMouseEnter() {
+        this._cursor.style.display = 'block';
+    }
+
+    _onMouseLeave() {
+        this._cursor.style.display = 'none';
+        // 鼠标离开时如果正在触摸，发送 ACTION_UP
+        if (this.isTouching) {
+            this.isTouching = false;
+            this._cursor.classList.remove('active');
+            this._send({
+                type: 'touch',
+                action: 1, // ACTION_UP
+                pointerId: 0,
+                x: 0, y: 0,
+                screenWidth: this.deviceWidth,
+                screenHeight: this.deviceHeight,
+                pressure: 0,
+            });
+        }
     }
 
     _onWheel(e) {

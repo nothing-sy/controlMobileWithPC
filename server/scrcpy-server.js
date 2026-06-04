@@ -54,7 +54,7 @@ class ScrcpyServer {
         console.log(`[ScrcpyServer] Step 5/6: Connecting control socket...`);
         const controlSocket = await this._connectWithRetry(port);
 
-        // 6. 读取设备元数据 (name + codec_id + width + height = 76 bytes)
+        // 6. 读取设备元数据 (name + width + height = 72 bytes)
         console.log(`[ScrcpyServer] Step 6/6: Reading device info...`);
         const deviceMeta = await this._readDeviceMeta(videoSocket);
 
@@ -98,6 +98,14 @@ class ScrcpyServer {
         videoSocket.on('error', (err) => {
             console.error(`[ScrcpyServer] Video socket error for ${serial}:`, err.message);
             this._cleanup(serial);
+        });
+
+        // 监听控制通道断开
+        controlSocket.on('close', () => {
+            console.log(`[ScrcpyServer] Control socket closed for ${serial}`);
+        });
+        controlSocket.on('error', (err) => {
+            console.error(`[ScrcpyServer] Control socket error for ${serial}:`, err.message);
         });
 
         console.log(`[ScrcpyServer] Connected to ${serial} (${deviceInfo.deviceName} ${deviceInfo.width}x${deviceInfo.height})`);
@@ -185,22 +193,24 @@ class ScrcpyServer {
     }
 
     /**
-     * 读取设备元数据 (scrcpy v2.0~v4.0 协议)
+     * 读取设备元数据
      *
-     * video socket 上的完整数据流:
+     * video socket 上的数据流:
      *   [64 bytes]  设备名称 (null-padded)
-     *   [4 bytes]   视频编码 ID (例如 "h264" = 0x68323634)
      *   [4 bytes]   视频宽度 (big-endian uint32)
      *   [4 bytes]   视频高度 (big-endian uint32)
-     * 共 76 字节
+     * 共 72 字节
+     *
+     * 注意: codec_id (send_codec_meta) 默认不发送（需显式启用），
+     * 因此元数据为 72 字节，不包含 codec_id。
+     * 如果未来启用了 send_codec_meta，则应为 76 字节 (64+4+4+4)。
      */
     _readDeviceMeta(socket) {
         return new Promise((resolve, reject) => {
             const DEVICE_NAME_SIZE = 64;
-            const CODEC_ID_SIZE = 4;
             const VIDEO_WIDTH_SIZE = 4;
             const VIDEO_HEIGHT_SIZE = 4;
-            const TOTAL_SIZE = DEVICE_NAME_SIZE + CODEC_ID_SIZE + VIDEO_WIDTH_SIZE + VIDEO_HEIGHT_SIZE; // 76
+            const TOTAL_SIZE = DEVICE_NAME_SIZE + VIDEO_WIDTH_SIZE + VIDEO_HEIGHT_SIZE; // 72
             let buffer = Buffer.alloc(0);
 
             const timeout = setTimeout(() => {
@@ -225,13 +235,12 @@ class ScrcpyServer {
                     const nullIdx = nameBuf.indexOf(0);
                     const deviceName = nameBuf.subarray(0, nullIdx !== -1 ? nullIdx : DEVICE_NAME_SIZE).toString('utf-8');
 
-                    const codecId = buffer.subarray(DEVICE_NAME_SIZE, DEVICE_NAME_SIZE + CODEC_ID_SIZE).toString('ascii');
-                    const videoWidth = buffer.readUInt32BE(DEVICE_NAME_SIZE + CODEC_ID_SIZE);
-                    const videoHeight = buffer.readUInt32BE(DEVICE_NAME_SIZE + CODEC_ID_SIZE + VIDEO_WIDTH_SIZE);
+                    const videoWidth = buffer.readUInt32BE(DEVICE_NAME_SIZE);
+                    const videoHeight = buffer.readUInt32BE(DEVICE_NAME_SIZE + VIDEO_WIDTH_SIZE);
 
-                    console.log(`[ScrcpyServer] Codec: ${codecId}, Video: ${videoWidth}x${videoHeight}`);
+                    console.log(`[ScrcpyServer] Video: ${videoWidth}x${videoHeight}`);
 
-                    resolve({ deviceName, codecId, videoWidth, videoHeight });
+                    resolve({ deviceName, videoWidth, videoHeight });
                 }
             };
 

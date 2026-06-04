@@ -256,10 +256,12 @@ class App {
             `${info.deviceName} · ${info.width}×${info.height}`;
 
         // 初始化控制器
+        // ★ 关键：使用 videoWidth/videoHeight（视频编码尺寸）而非物理分辨率
+        // scrcpy 的 PositionMapper 会校验触控消息中的 screenWidth/screenHeight 是否等于视频尺寸
         this.control = new DeviceControl(
             this.elements.overlay,
             this.ws,
-            { width: info.width, height: info.height }
+            { width: info.videoWidth || info.width, height: info.videoHeight || info.height }
         );
 
         // 显示控制界面

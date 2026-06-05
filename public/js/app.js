@@ -15,6 +15,7 @@ class App {
         this.maxReconnectAttempts = 5;
         this.connectingTimer = null;     // 连接设备超时计时器
         this.isConnectingDevice = false; // 是否正在连接设备（防止重复点击）
+        this.videoViewport = null;
 
         // DOM 引用
         this.elements = {
@@ -208,6 +209,13 @@ class App {
             this.player.onStats = (stats) => {
                 this.elements.fpsText.textContent = `${stats.fps} FPS`;
             };
+            this.player.onVideoSize = ({ width, height, canvas }) => {
+                this.videoViewport = { width, height, canvas };
+                if (this.control) {
+                    this.control.setViewportElement(canvas);
+                    this.control.updateDeviceSize(width, height);
+                }
+            };
 
             // 发送开始镜像请求
             this.ws.send(JSON.stringify({
@@ -261,8 +269,15 @@ class App {
         this.control = new DeviceControl(
             this.elements.overlay,
             this.ws,
-            { width: info.videoWidth || info.width, height: info.videoHeight || info.height }
+            {
+                width: this.videoViewport?.width || info.videoWidth || info.width,
+                height: this.videoViewport?.height || info.videoHeight || info.height,
+            },
+            this.videoViewport?.canvas || this.player?.canvas || this.elements.video
         );
+        if (this.videoViewport?.canvas) {
+            this.control.setViewportElement(this.videoViewport.canvas);
+        }
 
         // 显示控制界面
         this.elements.videoContainer.classList.remove('hidden');
@@ -271,6 +286,10 @@ class App {
         this.elements.loadingOverlay.classList.add('hidden');
         this.elements.connectBtn.classList.add('hidden');
         this.elements.disconnectBtn.classList.remove('hidden');
+        requestAnimationFrame(() => {
+            const viewport = this.videoViewport?.canvas || this.player?.canvas || this.elements.video;
+            this.control?.setViewportElement(viewport);
+        });
 
         this._updateStatus('mirroring', `正在镜像 ${info.deviceName}`);
 
@@ -292,6 +311,7 @@ class App {
             this.control.destroy();
             this.control = null;
         }
+        this.videoViewport = null;
 
         this.elements.videoContainer.classList.add('hidden');
         this.elements.controlBar.classList.add('hidden');

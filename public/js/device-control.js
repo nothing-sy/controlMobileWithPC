@@ -14,12 +14,14 @@ class DeviceControl {
      * @param {HTMLElement} overlayEl - 事件捕获覆盖层（覆盖在视频上方）
      * @param {WebSocket} ws - WebSocket 连接
      * @param {Object} deviceInfo - { width, height } 设备屏幕分辨率
+     * @param {HTMLElement} viewportEl - 实际显示视频的元素（Canvas）
      */
-    constructor(overlayEl, ws, deviceInfo) {
+    constructor(overlayEl, ws, deviceInfo, viewportEl = null) {
         this.overlay = overlayEl;
         this.ws = ws;
         this.deviceWidth = deviceInfo.width;
         this.deviceHeight = deviceInfo.height;
+        this.viewportEl = viewportEl || overlayEl;
         this.isTouching = false;
         this.enabled = true;
         this._sendCount = 0;
@@ -40,8 +42,10 @@ class DeviceControl {
         this._onContextMenu = this._onContextMenu.bind(this);
         this._onMouseEnter = this._onMouseEnter.bind(this);
         this._onMouseLeave = this._onMouseLeave.bind(this);
+        this._onResize = () => this._syncOverlayToViewport();
 
         this._bind();
+        this._syncOverlayToViewport();
 
         console.log(`[DeviceControl] 初始化完成, 设备分辨率: ${this.deviceWidth}x${this.deviceHeight}, overlay: ${this.overlay ? this.overlay.id : 'null'}`);
     }
@@ -61,6 +65,7 @@ class DeviceControl {
         document.addEventListener('mouseup', this._onMouseUp);
         document.addEventListener('keydown', this._onKeyDown);
         document.addEventListener('keyup', this._onKeyUp);
+        window.addEventListener('resize', this._onResize);
     }
 
     /**
@@ -77,6 +82,7 @@ class DeviceControl {
         document.removeEventListener('mouseup', this._onMouseUp);
         document.removeEventListener('keydown', this._onKeyDown);
         document.removeEventListener('keyup', this._onKeyUp);
+        window.removeEventListener('resize', this._onResize);
         if (this._cursor && this._cursor.parentElement) {
             this._cursor.parentElement.removeChild(this._cursor);
         }
@@ -84,12 +90,58 @@ class DeviceControl {
     }
 
     /**
+     * 更新 scrcpy 期望的视频尺寸。PositionMapper 会用这个尺寸校验触控事件。
+     */
+    updateDeviceSize(width, height) {
+        const nextWidth = Math.round(width);
+        const nextHeight = Math.round(height);
+        if (!nextWidth || !nextHeight) return;
+
+        if (this.deviceWidth !== nextWidth || this.deviceHeight !== nextHeight) {
+            console.log(`[DeviceControl] 更新触控视频尺寸: ${this.deviceWidth}x${this.deviceHeight} → ${nextWidth}x${nextHeight}`);
+            this.deviceWidth = nextWidth;
+            this.deviceHeight = nextHeight;
+        }
+    }
+
+    /**
+     * 绑定实际渲染视频的元素，overlay 和坐标映射都跟随它。
+     */
+    setViewportElement(viewportEl) {
+        if (!viewportEl || this.viewportEl === viewportEl) {
+            this._syncOverlayToViewport();
+            return;
+        }
+
+        this.viewportEl = viewportEl;
+        this._syncOverlayToViewport();
+    }
+
+    _getViewportRect() {
+        const rect = this.viewportEl?.getBoundingClientRect();
+        if (rect && rect.width > 0 && rect.height > 0) return rect;
+        return this.overlay.getBoundingClientRect();
+    }
+
+    _syncOverlayToViewport() {
+        if (!this.overlay || !this.viewportEl || this.viewportEl === this.overlay) return;
+
+        this.overlay.style.left = `${this.viewportEl.offsetLeft}px`;
+        this.overlay.style.top = `${this.viewportEl.offsetTop}px`;
+        this.overlay.style.width = `${this.viewportEl.offsetWidth}px`;
+        this.overlay.style.height = `${this.viewportEl.offsetHeight}px`;
+        this.overlay.style.right = 'auto';
+        this.overlay.style.bottom = 'auto';
+    }
+
+    /**
      * 将浏览器坐标映射到设备坐标
      */
     _mapCoords(clientX, clientY) {
-        const rect = this.overlay.getBoundingClientRect();
-        const x = (clientX - rect.left) / rect.width;
-        const y = (clientY - rect.top) / rect.height;
+        this._syncOverlayToViewport();
+        const rect = this._getViewportRect();
+        const x = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+        const y = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
         return {
             x: Math.round(x * this.deviceWidth),
             y: Math.round(y * this.deviceHeight),
@@ -120,6 +172,7 @@ class DeviceControl {
      * 显示点击涟漪效果
      */
     _showRipple(clientX, clientY) {
+        this._syncOverlayToViewport();
         const rect = this.overlay.getBoundingClientRect();
         const ripple = document.createElement('div');
         ripple.className = 'touch-ripple';
@@ -157,6 +210,7 @@ class DeviceControl {
     }
 
     _onMouseMove(e) {
+        this._syncOverlayToViewport();
         // 更新光标位置（无论是否在触摸）
         const rect = this.overlay.getBoundingClientRect();
         this._cursor.style.left = (e.clientX - rect.left) + 'px';

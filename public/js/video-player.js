@@ -15,10 +15,12 @@ class VideoPlayer {
         this.ctx = null;
         this.decoder = null;
         this.onStats = null;
+        this.onVideoSize = null;
         this.frameCount = 0;
         this.lastStatsTime = 0;
         this.width = 0;
         this.height = 0;
+        this._lastNotifiedSize = null;
         this.initialized = false;
         this.pendingFrames = [];
         this.sps = null;
@@ -45,6 +47,23 @@ class VideoPlayer {
         if (this._debugEl) {
             this._debugEl.textContent = `${state}${detail ? ' — ' + detail : ''}`;
         }
+    }
+
+    /**
+     * 通知外层真实解码尺寸，触控协议必须使用这个尺寸做 screenWidth/screenHeight。
+     */
+    _notifyVideoSize() {
+        if (!this.width || !this.height || !this.canvas || !this.onVideoSize) return;
+
+        const key = `${this.width}x${this.height}`;
+        if (this._lastNotifiedSize === key) return;
+        this._lastNotifiedSize = key;
+
+        this.onVideoSize({
+            width: this.width,
+            height: this.height,
+            canvas: this.canvas,
+        });
     }
 
     /**
@@ -253,6 +272,7 @@ class VideoPlayer {
                 this.canvas.width = this.width;
                 this.canvas.height = this.height;
                 this.canvas.style.aspectRatio = `${this.width} / ${this.height}`;
+                this._notifyVideoSize();
             }
 
             this.initialized = true;
@@ -351,6 +371,7 @@ class VideoPlayer {
             this.width = frame.displayWidth;
             this.height = frame.displayHeight;
             this.canvas.style.aspectRatio = `${this.width} / ${this.height}`;
+            this._notifyVideoSize();
         }
 
         this.ctx.drawImage(frame, 0, 0);

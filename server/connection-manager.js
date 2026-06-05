@@ -107,16 +107,30 @@ class ConnectionManager {
      */
     _forwardControl(ws, message) {
         const session = this.sessions.get(ws);
-        if (!session || !session.running) {
-            console.warn(`[ConnectionManager] 控制消息被丢弃: session=${!!session}, running=${session?.running}, type=${message.type}`);
+        if (!session) {
+            console.warn(`[ConnectionManager] ❌ 控制消息被丢弃: 无 session (ws 可能未 start_mirror), type=${message.type}`);
+            return;
+        }
+        if (!session.running) {
+            console.warn(`[ConnectionManager] ❌ 控制消息被丢弃: session.running=false, connecting=${session.connecting}, serial=${session.serial}, type=${message.type}`);
             return;
         }
 
         const conn = scrcpyServer.getConnection(session.serial);
-        if (!conn || !conn.controlSocket || conn.controlSocket.destroyed) {
-            console.warn(`[ConnectionManager] 控制通道不可用: conn=${!!conn}, controlSocket=${!!conn?.controlSocket}, destroyed=${conn?.controlSocket?.destroyed}, type=${message.type}`);
+        if (!conn) {
+            console.warn(`[ConnectionManager] ❌ 控制通道不可用: scrcpy 无活跃连接, serial=${session.serial}, type=${message.type}`);
             return;
         }
+        if (!conn.controlSocket) {
+            console.warn(`[ConnectionManager] ❌ 控制通道不可用: controlSocket=null, serial=${session.serial}, type=${message.type}`);
+            return;
+        }
+        if (conn.controlSocket.destroyed) {
+            console.warn(`[ConnectionManager] ❌ 控制通道不可用: controlSocket 已销毁, serial=${session.serial}, type=${message.type}`);
+            return;
+        }
+
+        this._logPositionalControl(message, conn);
 
         let binaryData = null;
         switch (message.type) {
@@ -128,15 +142,40 @@ class ConnectionManager {
         }
 
         if (binaryData) {
-            // 前 10 次打印调试日志
             if (!this._controlMsgCount) this._controlMsgCount = 0;
             this._controlMsgCount++;
-            if (this._controlMsgCount <= 10) {
+            if (this._controlMsgCount <= 20) {
                 const hex = binaryData.toString('hex').match(/.{1,2}/g).join(' ');
-                console.log(`[ConnectionManager] 控制消息 #${this._controlMsgCount}: type=${message.type}, bytes=${binaryData.length}, hex=${hex}`);
+                console.log(`[ConnectionManager] ✅ 控制消息 #${this._controlMsgCount}: type=${message.type}, bytes=${binaryData.length}, hex=${hex}`);
             }
-            conn.controlSocket.write(binaryData);
+            const flushed = conn.controlSocket.write(binaryData);
+            if (!flushed) {
+                console.warn(`[ConnectionManager] ⚠️ 控制消息写入缓冲 (socket 背压), type=${message.type}`);
+            }
+        } else {
+            console.warn(`[ConnectionManager] ❌ 控制消息编码失败: binaryData=null, type=${message.type}`);
         }
+    }
+
+    /**
+     * 打印坐标类控制消息，重点观察 scrcpy PositionMapper 需要的 video size 是否匹配。
+     */
+    _logPositionalControl(message, conn) {
+        if (message.type !== 'touch' && message.type !== 'scroll') return;
+
+        if (!this._positionalMsgCount) this._positionalMsgCount = 0;
+        this._positionalMsgCount++;
+        if (this._positionalMsgCount > 30 && this._positionalMsgCount % 100 !== 0) return;
+
+        const info = conn.deviceInfo || {};
+        const expected = `${info.videoWidth || '?'}x${info.videoHeight || '?'}`;
+        const actual = `${message.screenWidth || '?'}x${message.screenHeight || '?'}`;
+        const coord = `${Math.round(message.x || 0)},${Math.round(message.y || 0)}`;
+        const extra = message.type === 'touch'
+            ? `action=${message.action}, pointerId=${message.pointerId ?? 0}`
+            : `hScroll=${message.hScroll || 0}, vScroll=${message.vScroll || 0}`;
+
+        console.log(`[ConnectionManager] 坐标消息 #${this._positionalMsgCount}: type=${message.type}, ${extra}, pos=${coord}, screen=${actual}, video=${expected}`);
     }
 
     /**
@@ -189,16 +228,18 @@ class ConnectionManager {
             session.connecting = false;
 
             // 发送设备信息给浏览器
+            const deviceInfo = {
+                serial,
+                deviceName: connection.deviceInfo.deviceName,
+                width: connection.deviceInfo.width,
+                height: connection.deviceInfo.height,
+                videoWidth: connection.deviceInfo.videoWidth,
+                videoHeight: connection.deviceInfo.videoHeight,
+            };
+            console.log(`[ConnectionManager] 📱 设备信息:`, JSON.stringify(deviceInfo));
             ws.send(JSON.stringify({
                 type: 'device_info',
-                data: {
-                    serial,
-                    deviceName: connection.deviceInfo.deviceName,
-                    width: connection.deviceInfo.width,
-                    height: connection.deviceInfo.height,
-                    videoWidth: connection.deviceInfo.videoWidth,
-                    videoHeight: connection.deviceInfo.videoHeight,
-                }
+                data: deviceInfo,
             }));
 
             // 开始转发视频流

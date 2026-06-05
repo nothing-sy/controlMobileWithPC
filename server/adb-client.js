@@ -206,9 +206,10 @@ class AdbClient {
             'power_off_on_close=false',
             'clipboard_autosync=false',
             'send_device_meta=true',
+            'send_stream_meta=true',
             'send_frame_meta=true',
             'send_dummy_byte=true',
-            'log_level=info',
+            'log_level=verbose',
         ];
 
         const cmd = `CLASSPATH=${SCRCPY_SERVER_REMOTE_PATH} app_process / com.genymobile.scrcpy.Server ${args.join(' ')}`;
